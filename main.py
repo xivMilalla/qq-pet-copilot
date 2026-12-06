@@ -385,7 +385,8 @@ TASK_SETTING_FIELDS = [
     ('adventure.times_per_day', '每天冒险次数（0 不冒险）', 'int'),
     ('adventure.start_time', '冒险调度时间', 'str'),
     ('adventure.skip_bad_weather', '冒险跳过"天色不对"', 'bool'),
-    ('adventure.batch', '单轮冒险次数', 'int'),
+    ('adventure.skip_bad_weather_wait', '天色不对检测窗口（秒）', 'int'),
+    ('adventure.batch', '单轮冒险次数（至少 1）', 'int'),
     ('adventure.type', '冒险类型', ['附近走走', '诗和远方']),
     ('visit.times_per_day', '每天踩踩次数（0 不踩）', 'int'),
     ('visit.start_time', '踩踩调度时间', 'str'),
@@ -1908,8 +1909,14 @@ class MainWindow(MSFluentWindow):
         """
         if kind == 'int':
             w = _NoWheelSpinBox()
-            # 体力/清洁是 0-100，其余次数/阈值放宽
-            w.setRange(0, 100 if key.startswith('care.') else 99999)
+            # 体力/清洁是 0-100；单轮冒险次数至少 1（0 会让整轮不派冒险，
+            # 旧版会静默把冒险判成「当天不可继续」）；其余次数/阈值放宽
+            if key.startswith('care.'):
+                w.setRange(0, 100)
+            elif key == 'adventure.batch':
+                w.setRange(1, 99999)
+            else:
+                w.setRange(0, 99999)
             # 用 valueChanged 而非 editingFinished：滚轮/滚动导致的失焦不再误触发保存，
             # 只有数值真的变化（箭头/键盘/输入提交）才保存；_load_settings 用 blockSignals 防误存
             w.valueChanged.connect(lambda _v, k=key: self.save_field(k))
