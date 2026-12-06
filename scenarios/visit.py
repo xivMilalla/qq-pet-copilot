@@ -1,7 +1,8 @@
 """踩踩场景：访问好友宠物页点"踩踩"。
 
 流程（u2 控件定位，分辨率无关）：
-1. 点击 好友（visit_friends）打开好友面板
+1. 点击 好友（visit_friends）打开好友面板；面板弹出但列表空白（没加载出数据）
+   时自动返回一页重开，最多 3 次（DeviceScenario.open_friend_list）
 2. 点击 访问（visit）进入第一个好友的宠物页
    （模拟器模式：门禁已翻转（scheme 路径）时与真机一致；门禁未翻转
    （frida 兜底）时改为 root am start 直开好友页，见 goto_first_friend）
@@ -73,7 +74,9 @@ class VisitScenario(DeviceScenario):
         if opener.EMULATOR_MODE and not opener.GATE_OPEN:
             self._goto_first_friend_emulator()
             return
-        self.click_until_gone_or_see('visit_friends', 'visit', '打开好友列表')
+        # 打开好友面板并确认列表真的有数据：空白（面板弹出但没加载出好友行）
+        # 时返回一页重开，最多 3 次——不能把"空白"当成"还没点开"反复猛点好友入口
+        self.open_friend_list()
         # 不额外等固定 1 秒：点访问靠 click_until_gone_or_see 重试（点不中下一轮再点）
         self.click_until_gone_or_see('visit', 'visit_step', '访问好友')
 

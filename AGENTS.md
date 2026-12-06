@@ -155,6 +155,15 @@ $PY build.py --emulator          # 模拟器版（内置 frida 客户端；frida
   不重启设备，1 小时内最多 `PET_REOPEN_LIMIT = 3` 次），失败才 `recover()` 重启设备/模拟器。
   新增页面/流程改导航时不要绕过 `ensure_main_page()` 自己连按返回。
   前台识别优先 u2 `app_current()`，失败回退 `dumpsys window` 的 `mCurrentFocus`。
+- **好友列表空白重开**（2026-12 修复"面板弹出但列表没数据→猛点好友入口"）：
+  踩踩/好友护理/好友雇佣/PK 都走 `VisitScenario.goto_first_friend()` → 调
+  `DeviceScenario.open_friend_list()`。判定"列表有数据"用 `visit`（好友行的
+  访问/回访按钮）或 `visit_friend_item`（`content-desc` 以 "好友 " 开头的行）；
+  面板弹出但两者都没有 = 空白：只点一次 `visit_friends` 入口，在
+  `FRIEND_LIST_LOAD_TIMEOUT = 4s` 内轮询，仍空白就 `go_back()` 返回一页重开，
+  最多 `FRIEND_LIST_OPEN_RETRIES = 3` 次，3 次都空白才抛 RuntimeError。
+  不要退回 `click_until_gone_or_see('visit_friends','visit',...)`——它会把空白当成
+  "还没点开"，猛点 10 次后抛误导性错误，还可能连带触发误重启设备。
 - **OCR 置信度**：命中下限 `src/locators.py` 的 `OCR_MIN_SCORE`（默认 0.5）。
 - **异常分级重试**：场景抛异常 → 先回主页面重进场景重试一次（页面错乱多半能
   自愈，不必重启）→ 仍失败才走 `Runner.recover()`（`src/recover.py`：adb reboot →

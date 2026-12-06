@@ -80,7 +80,9 @@ class FriendCareScenario(VisitScenario):
             visible = self._friend_items()
             if not visible:
                 # 点访问后 visit 消失不代表好友家已渲染完（模拟器上加载慢），
-                # 列表还是空的就等一轮再抓，避免误判"好友不存在"
+                # 列表还是空的就等一轮再抓，避免误判"好友不存在"。
+                # 注意：面板刚打开就空白的"整页空"由 open_friend_list() 返回重开处理，
+                # 这里只处理进入好友页之后列表滚动加载的短暂空窗
                 log('好友列表还没加载出来，等待重试')
                 time.sleep(CLICK_INTERVAL)
                 continue

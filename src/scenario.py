@@ -37,6 +37,9 @@ DEFER_FALLBACK_SECONDS = 15     # OCR 识别不到剩余时间时的兜底重估
 # 缩短后尽早复查，OCR 通常下一轮就能读到真实剩余并收敛到准确收尾时间
 DEFER_END_MARGIN_SECONDS = 1    # 剩余时间换算收尾时间点时加的余量（秒）
 FINISH_DETECTION_ATTEMPTS = 5   # finish_pending 出门后检测结算页/进行中状态的重试次数
+FRIEND_LIST_OPEN_RETRIES = 3     # 好友列表空白（面板弹出但没数据）时的"返回重开"次数上限
+FRIEND_LIST_LOAD_TIMEOUT = 4.0   # 打开好友面板后等列表数据的轮询时长（秒）：空白判定
+                                 # 要留足慢加载时间，模拟器上好友页首次加载实测可能 >2 秒
 
 
 class TaskDeferred(Exception):
@@ -186,6 +189,52 @@ class DeviceScenario:
                     log(f'{stage}: 未找到 {click_name}，等待重试 ({attempt}/{max_attempts})')
             time.sleep(CLICK_INTERVAL)
         raise RuntimeError(f'{stage}: 重试 {max_attempts} 次仍未出现 {wait_name}')
+
+    # ---- 好友列表（踩踩/护理/雇佣/PK 共用） ----
+
+    def _friend_list_loaded(self, source=None) -> bool:
+        """好友面板里是否已经加载出数据（有"访问"按钮或"好友 xxx"行）。
+
+        面板弹出但列表空白时两者都不存在：不能把"空白"当成"还没点开"去反复点
+        好友入口（旧实现 click_until_gone_or_see 会猛点 NAV_TIMEOUT 次后抛
+        「重试 10 次仍未出现 visit」，还可能连带触发误重启设备）。
+        """
+        if self.see('visit', source=source):
+            return True
+        return bool(self.dev.find_xpath_all(LOCATORS['visit_friend_item']['xpath'][0],
+                                            source=source))
+
+    def open_friend_list(self, stage: str = '打开好友列表') -> None:
+        """打开好友面板并确认列表已加载；空白则返回一页后重开（最多 3 次）。
+
+        每轮只点一次好友入口，然后在 FRIEND_LIST_LOAD_TIMEOUT 内轮询列表数据：
+        - 有数据：直接返回，正常路径零多余操作；
+        - 一直空白：log「好友列表空白（无好友项），返回重开」，执行一次 go_back
+          （遵循 schedule.back_method 的返回方式）再重开；
+        - 连续 FRIEND_LIST_OPEN_RETRIES 次都空白才抛 RuntimeError，交给上层
+          run_one 的重试/轻量重开链路，避免在"点好友"上白耗 10 轮。
+        """
+        for attempt in range(1, FRIEND_LIST_OPEN_RETRIES + 1):
+            if self._friend_list_loaded():
+                log(f'{stage}: 好友列表已加载')
+                return
+            entry = self.see('visit_friends')
+            if entry:
+                self.click(entry[0], entry[1])
+                time.sleep(CLICK_INTERVAL)
+            deadline = time.monotonic() + FRIEND_LIST_LOAD_TIMEOUT
+            while time.monotonic() < deadline:
+                source = self.dev.hierarchy()
+                if self._friend_list_loaded(source):
+                    log(f'{stage}: 好友列表已加载')
+                    return
+                time.sleep(CLICK_INTERVAL)
+            if attempt < FRIEND_LIST_OPEN_RETRIES:
+                log(f'{stage}: 好友列表空白（无好友项），返回重开 '
+                    f'({attempt}/{FRIEND_LIST_OPEN_RETRIES})')
+                self.go_back()
+                time.sleep(CLICK_INTERVAL)
+        raise RuntimeError(f'{stage}: 连续 {FRIEND_LIST_OPEN_RETRIES} 次打开好友列表均为空白')
 
     def go_back(self, screen=None, source=None) -> bool:
         """按配置的返回方式（schedule.back_method）回退一页，返回是否执行了返回。
