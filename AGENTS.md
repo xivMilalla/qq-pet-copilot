@@ -164,6 +164,16 @@ $PY build.py --emulator          # 模拟器版（内置 frida 客户端；frida
   最多 `FRIEND_LIST_OPEN_RETRIES = 3` 次，3 次都空白才抛 RuntimeError。
   不要退回 `click_until_gone_or_see('visit_friends','visit',...)`——它会把空白当成
   "还没点开"，猛点 10 次后抛误导性错误，还可能连带触发误重启设备。
+- **冒险"天色不对"跳过**（2026-12 修复）：冒险详情框第一句固定是"我出门了…"、
+  "天色不对"在第二句，第二句的渲染时机不固定——旧实现固定 `time.sleep(5)` 后只 OCR
+  一次，实测常常还没渲染就放行（"时灵时不灵"）。现改为窗口轮询：窗口 =
+  `adventure.skip_bad_weather_wait`（默认 10 秒，设置页"天色不对检测窗口"），每
+  `BAD_WEATHER_POLL_SECONDS`(1s) OCR 一次下半屏，用 `find_text` 归一化匹配（不要退回
+  裸 `in`，OCR 会拆框/多空格）。被召回的场次**不计次**（放弃收益），`run()` 用
+  while + dispatched 计数：召回后立刻重开下一场（不消耗批次、不插其它任务），连续召回
+  `BAD_WEATHER_RETRY_LIMIT`(6) 次才回主页面；召回按钮找不到时按正常冒险继续（不再抛异常）。
+  `adventure.batch` 至少 1（0 会让 `range(0)` 空跑 → 整轮不派冒险 → 任务被判
+  「当天不可继续」）：`validate_field`、设置页数字框下限 1、`run()` 兜底 12 三层防护。
 - **OCR 置信度**：命中下限 `src/locators.py` 的 `OCR_MIN_SCORE`（默认 0.5）。
 - **异常分级重试**：场景抛异常 → 先回主页面重进场景重试一次（页面错乱多半能
   自愈，不必重启）→ 仍失败才走 `Runner.recover()`（`src/recover.py`：adb reboot →
