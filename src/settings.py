@@ -41,6 +41,7 @@ DEFAULTS = {
     'adventure.times_per_day': 1,
     'adventure.start_time': '08:00',
     'adventure.skip_bad_weather': False,
+    'adventure.skip_bad_weather_wait': 10,
     'adventure.batch': 12,
     'adventure.type': '附近走走',
     'visit.times_per_day': 10,
@@ -143,6 +144,18 @@ def validate_field(key: str, value):
             return False, default
     if key in ('schedule.check_interval', 'schedule.main_page_checks'):
         # 检查间隔至少 1 秒 / 检测次数至少 1 次（0 会变成无间隔死循环或不设防点 back）
+        try:
+            return (True, value) if int(value) >= 1 else (False, default)
+        except (TypeError, ValueError):
+            return False, default
+    if key == 'adventure.skip_bad_weather_wait':
+        # 检测窗口 3~60 秒：太小会漏掉第二句"天色不对"，太大会拖慢每一场冒险
+        try:
+            return (True, value) if 3 <= int(value) <= 60 else (False, default)
+        except (TypeError, ValueError):
+            return False, default
+    if key == 'adventure.batch':
+        # 单轮冒险次数至少 1：0 会让 range(0) 空跑，整轮不派冒险就被判「当天不可继续」
         try:
             return (True, value) if int(value) >= 1 else (False, default)
         except (TypeError, ValueError):

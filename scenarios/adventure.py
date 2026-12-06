@@ -7,8 +7,10 @@
 3. 点击 adventure 进入准备页面，直到出现 adventure_start（"出发"）按钮
 4. 确保选中配置的冒险类型（adventure.type：附近走走/诗和远方，2026-09 新增），
    点击 adventure_start 开始冒险，直到出现 adventure_in 标志；
-   配置 adventure.skip_bad_weather 开启时，开始 5 秒后 OCR 下半屏（冒险详情框）：
-   含"天色不对"则点"召回"->"确认召回"，计入一次冒险，不再等冒险结束
+   配置 adventure.skip_bad_weather 开启时，以 adventure.skip_bad_weather_wait
+   （默认 10 秒）为窗口，每秒 OCR 一次下半屏（冒险详情框）：出现"天色不对"
+   则点"召回"->"确认召回"。被召回的场次不计入当天次数（放弃收益），并在同一轮
+   里立刻重开下一场，连续召回达 BAD_WEATHER_RETRY_LIMIT 次才回主页面
 5. 冒险中按配置的检查间隔（schedule.check_interval）检查，直到出现 adventure_end 标志
 6. 一轮连跑 ADVENTURE_BATCH（默认 12）次冒险，期间不回主页面；
    跑满（或达当天上限）后回主页面，交由执行器重新判断
@@ -34,11 +36,16 @@ from src.progress import (
 )
 from src.scenario import CLICK_INTERVAL, DeviceScenario
 
-BAD_WEATHER_WAIT = 5.0    # 开始冒险后等冒险详情框加载的时间（秒）
+BAD_WEATHER_SCAN_SECONDS = 10.0  # 等"天色不对"第二句的默认窗口（秒，可由配置覆盖）
+BAD_WEATHER_POLL_SECONDS = 1.0   # 窗口内 OCR 轮询间隔（秒）
+# 冒险详情框第一句固定是"我出门了…"，"天色不对"在第二句；第二句渲染时机不固定
+# （旧实现固定等 5 秒，实测常常还没出现就被放行，表现为"时灵时不灵"），
+# 所以改为在窗口内轮询，命中即召回
 BAD_WEATHER_KEYWORD = '天色不对'
 RECALL_KEYWORD = '召回'
 ADVENTURE_BATCH = 12      # 一轮连跑的冒险次数（跑满后回主页面，供执行器重新判断）
 RECALL_CONFIRM_TRIES = 3  # 点召回后等/重试确认弹窗的次数（不再傻等 10 次）
+BAD_WEATHER_RETRY_LIMIT = 6  # 同一轮内连续召回的次数上限（天色不对连发时防止无限重开）
 # 冒险类型（2026-09 更新后准备页可选）：附近走走（约45秒）/ 诗和远方（约2小时）
 ADVENTURE_TYPES = ('附近走走', '诗和远方')
 # 选中卡的蓝色边框检测：边框行/列上蓝色像素占比超过该阈值视为选中
@@ -55,11 +62,13 @@ class AdventureScenario(DeviceScenario):
         self.skip_bad_weather = self.cfg.adventure.skip_bad_weather
         self.batch = self.cfg.adventure.batch
         self.adv_type = self.cfg.adventure.type
+        self.skip_bad_weather_wait = self.cfg.adventure.skip_bad_weather_wait
         if self.adv_type not in ADVENTURE_TYPES:
             log(f'冒险类型配置无效: {self.adv_type!r}，回退为 {ADVENTURE_TYPES[0]}')
             self.adv_type = ADVENTURE_TYPES[0]
         log(f'每天冒险次数: {self.times_per_day if self.times_per_day else "不冒险"}'
             f'，跳过"天色不对": {"开" if self.skip_bad_weather else "关"}'
+            f'，天色检测窗口 {self.skip_bad_weather_wait}s'
             f'，单轮冒险次数 {self.batch}，冒险类型 {self.adv_type}')
 
     # ---- 各阶段 ----
@@ -133,19 +142,19 @@ class AdventureScenario(DeviceScenario):
 
     def do_adventure(self) -> bool:
         """准备页面 -> 开始冒险 -> 等待 adventure_end -> 点 quit 退出。
-        开关开启时开始后先检测"天色不对"：命中则召回并确认，不再等冒险结束
-        （调用方照常计入一次冒险）。
+        开关开启时开始后先在检测窗口内轮询"天色不对"：命中则召回并确认，不再等
+        冒险结束；被召回的场次不计次（放弃这一场的收益），由 run() 在同一轮里
+        立刻重开下一场。
         延时收尾模式（defer_wait）：进行中登记 pending 后回主页面，到点由
-        调度器 finish_pending 收尾计数；召回同步完成则立即 count_cross 计数。
-        返回 True 表示走了"天色不对"召回（召回成功后回到主页面，不是"出门"页，
-        调用方应回主页面重进而不是直接点冒险入口）。"""
+        调度器 finish_pending 收尾计数。
+        返回 True 表示走了"天色不对"召回（召回后可能停在"出门"页，也可能落在
+        主页面，由 run() 的 _next_adventure_ready() 判断怎么重进）。"""
         self._ensure_adventure_type()
         self.click_until_gone_or_see('adventure_start', 'adventure_in', '开始冒险')
         if self.skip_bad_weather and self.recall_bad_weather():
-            if self.defer_wait:
-                # 召回即同步完成：立即计数（计数统一走 count_cross，
-                # 由 run() 刷新本地计数判断上限）
-                count_cross('adventure')
+            # 召回 = 放弃这一场的收益，不计入当天冒险次数（跳过关闭时天色不对的
+            # 冒险能带回收益才计次）；由 run() 立刻重开下一场，不回主页面
+            log('天色不对已召回，本次不计入当天冒险次数，继续冒险')
             return True
         log('已开始冒险，等待结束...')
         if self.defer_wait:
@@ -158,26 +167,58 @@ class AdventureScenario(DeviceScenario):
         return False
 
     def recall_bad_weather(self) -> bool:
-        """开始冒险 BAD_WEATHER_WAIT 秒后 OCR 下半屏（冒险详情框在其中）：
-        含"天色不对"则按"召回"文字的坐标点击，再点"确认召回"，返回 True；
-        不含返回 False（照常冒险）。
+        """窗口内轮询 OCR 下半屏（冒险详情框在其中）：出现"天色不对"则按"召回"
+        文字的坐标点击，再点"确认召回"，返回 True；窗口内始终没出现返回 False
+        （照常冒险）。
+
+        窗口 = adventure.skip_bad_weather_wait（默认 10 秒），每
+        BAD_WEATHER_POLL_SECONDS 秒 OCR 一次——第二句的渲染时机不固定，旧的
+        "固定等 5 秒再 OCR 一次"会漏检（这是"时灵时不灵"的根因）。
 
         曾用 adventure_detail xpath 裁剪详情框再 OCR：游戏更新会改控件层级
         （2026-08 更新后多层一级 FrameLayout，旧 xpath 失效），且实测下半屏
         整体 OCR 比"xpath 查 bounds + 裁剪 OCR"更快（720×1280 下 ~190ms vs
         ~270ms+一次层级 dump），故改为直接 OCR 下半屏，不再依赖该 xpath。"""
-        time.sleep(BAD_WEATHER_WAIT)
-        screen = self.screen()
-        half_y = screen.shape[0] // 2
-        results = ocr_texts(screen[half_y:, :])
-        log('冒险详情框 OCR: '
-            + (', '.join(f'{t!r}@({x},{y})' for t, x, y, _ in results) or '无'))
-        if not any(BAD_WEATHER_KEYWORD in text for text, *_ in results):
+        wait = BAD_WEATHER_SCAN_SECONDS
+        try:
+            wait = float(getattr(self, 'skip_bad_weather_wait', wait))
+        except (TypeError, ValueError):
+            pass
+        wait = max(BAD_WEATHER_POLL_SECONDS, wait)
+        deadline = time.monotonic() + wait
+        attempt = 0
+        recall = None
+        half_y = 0
+        while True:
+            attempt += 1
+            screen = self.screen()
+            half_y = screen.shape[0] // 2
+            results = ocr_texts(screen[half_y:, :])
+            # 用 find_text 而非裸 in：OCR 偶发拆框/多空格，「天色不 对」也要命中
+            hit = find_text(results, BAD_WEATHER_KEYWORD)
+            if hit:
+                log(f'冒险详情框 OCR(第 {attempt} 次): 命中"天色不对" '
+                    f'@({hit[0]},{half_y + hit[1]})')
+                recall = find_text(results, RECALL_KEYWORD)
+                break
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                log(f'冒险详情框 OCR(共 {attempt} 次): 未见"天色不对"，照常冒险'
+                    f'（窗口 {wait:g}s）')
+                return False
+            time.sleep(min(BAD_WEATHER_POLL_SECONDS, remain))
+        # 「召回」按钮可能比第二句晚一帧渲染：在剩余窗口内重试找它
+        while not recall and time.monotonic() < deadline:
+            time.sleep(BAD_WEATHER_POLL_SECONDS)
+            screen = self.screen()
+            half_y = screen.shape[0] // 2
+            results = ocr_texts(screen[half_y:, :])
+            recall = find_text(results, RECALL_KEYWORD)
+        if not recall:
+            # 找不到召回按钮时按正常冒险继续（不再抛异常把整场打成失败）
+            log('检测到"天色不对"但未找到召回按钮，照常冒险')
             return False
         # OCR 坐标是下半屏裁剪图内的，点击要加回纵偏移
-        recall = find_text(results, RECALL_KEYWORD)
-        if not recall:
-            raise RuntimeError('检测到"天色不对"但未找到召回按钮')
         log(f'检测到"天色不对"，点击召回 ({recall[0]}, {half_y + recall[1]})')
         self.click(recall[0], half_y + recall[1])
         time.sleep(CLICK_INTERVAL)
@@ -209,7 +250,8 @@ class AdventureScenario(DeviceScenario):
                 continue
             log(f'未找到确认召回按钮，等待重试 ({attempt}/{RECALL_CONFIRM_TRIES})')
             time.sleep(CLICK_INTERVAL)
-        raise RuntimeError('点击召回后未出现"确认召回"按钮')
+        log('点击召回后未出现"确认召回"按钮，按正常冒险继续')
+        return False
 
     def run(self, max_times: int | None = None, max_rounds: int = 0,
             batch: int | None = None) -> bool:
@@ -219,13 +261,21 @@ class AdventureScenario(DeviceScenario):
         batch: 一轮连跑的冒险次数，默认取配置 adventure.batch（默认 12）；
         连续冒险之间不回主页面——quit 后落在"出门"页面，直接点冒险入口进
         准备页开下一把；点不到（被弹回主页面/处于进行中状态）则回主页面
-        重进再继续本批。
+        重进再继续本批。batch <= 0 视为无效，按 ADVENTURE_BATCH 兜底（旧版
+        会 range(0) 空跑，整轮不派任何冒险就被判失败）。
+        "天色不对"被召回的场次不计入当天次数（放弃这一场的收益），且召回后在
+        同一轮里立刻重开下一场；连续召回达 BAD_WEATHER_RETRY_LIMIT 次才回主页面。
         返回本次调用是否完成了至少一次冒险。
         """
         if max_times is None:
             max_times = self.times_per_day
         if batch is None:
             batch = getattr(self, 'batch', ADVENTURE_BATCH)
+        if batch <= 0:
+            # 防御：手改 config.yaml 绕过设置页校验时，0 会让 range(batch) 空跑，
+            # 整轮不派任何冒险 → 返回 False → 任务被判「当天不可继续」（静默禁用）
+            log(f'单轮冒险次数 {batch} 无效（须 >= 1），按 {ADVENTURE_BATCH} 处理')
+            batch = ADVENTURE_BATCH
         today, done, history = load_progress(PROGRESS_FILE)
         log_history(history, today)
         start_done = done
@@ -284,16 +334,34 @@ class AdventureScenario(DeviceScenario):
                     return True
                 log('本轮结束，回主页面重新开始')
                 continue
-            # 连跑 batch 次冒险，期间不回主页面
-            for i in range(batch):
+            # 连跑 batch 次冒险，期间不回主页面。
+            # 用 while + dispatched 而不是 for：被"天色不对"召回的场次不计次，
+            # 必须原地立刻重开下一场（同一轮内不插其它任务），不消耗本批次数
+            dispatched = 0
+            recalls = 0
+            while dispatched < batch:
                 recalled = self.do_adventure()
+                if recalled:
+                    recalls += 1
+                    if recalls >= BAD_WEATHER_RETRY_LIMIT:
+                        self.ensure_main_page()
+                        log(f'已连续召回 {recalls} 次，回主页面交回调度器')
+                        return True
+                    finished = self._next_adventure_ready(after_recall=True)
+                    if finished and self.pending is not None:
+                        return True  # 延时收尾：pending 已登记，本轮直接结束
+                    if finished and count_finished(finished):
+                        return True
+                    if finished:
+                        break  # 重进时又等完别的活动：本批提前结束，交给下一轮
+                    continue
+                recalls = 0
                 if self.defer_wait:
                     if self.pending is not None:
                         # 冒险进行中已登记 pending，计数由 finish_pending 收尾时
                         # 统一进行，本轮（本批）直接结束
                         return True
-                    # 召回同步完成（skip_bad_weather）：count_cross 已计数，
-                    # 刷新本地计数判断上限
+                    # 延时收尾已在 finish_pending 里计数：刷新本地计数判断上限
                     today, done, history = load_progress(PROGRESS_FILE)
                     log(f'已完成第 {done} 次冒险'
                         + (f' / 目标 {max_times} 次' if max_times else ''))
@@ -303,56 +371,47 @@ class AdventureScenario(DeviceScenario):
                     save_progress(PROGRESS_FILE, today, done, history)
                     log(f'已完成第 {done} 次冒险'
                         + (f' / 目标 {max_times} 次' if max_times else ''))
+                dispatched += 1
                 if max_times and done >= max_times:
                     self.ensure_main_page()
                     log('达到当天冒险次数，结束')
                     return True
-                if i < batch - 1:
-                    if recalled:
-                        # 召回成功后实测停在"出门"页（main_sign 识别不到），不是主页面：
-                        # 出门页直接点冒险入口，省一次 back + 出门；只有真的在主页面
-                        # （家里）才回家重进
-                        if self.see('main_sign'):
-                            log('召回后已在主页面，回主页面重新进入冒险')
-                            self.ensure_main_page()
-                            finished = self.goto_adventure()
-                        else:
-                            log('召回后已在出门页面，直接点冒险入口')
-                            try:
-                                self.click_until_gone_or_see(
-                                    'adventure', 'adventure_start', '前往冒险')
-                                finished = None
-                            except RuntimeError:
-                                log('召回后直接点冒险入口失败，回主页面重进')
-                                self.ensure_main_page()
-                                finished = self.goto_adventure()
-                        if finished and self.pending is not None:
-                            return True  # 延时收尾：pending 已登记，本轮直接结束
-                        if finished and count_finished(finished):
-                            return True
-                        if finished:
-                            break  # 重进时又等完别的活动：本批提前结束，交给下一轮
-                        continue
-                    # 上一把 quit 后落在"出门"页面：直接点冒险入口进准备页开下一把。
-                    # 点不到=被弹回主页面/处于进行中状态，回主页面重进
-                    try:
-                        self.click_until_gone_or_see(
-                            'adventure', 'adventure_start', '前往冒险')
-                    except RuntimeError:
-                        log('冒险后未在出门页面，回主页面重新进入')
-                        self.ensure_main_page()
-                        finished = self.goto_adventure()
-                        if finished and self.pending is not None:
-                            return True  # 延时收尾：pending 已登记，本轮直接结束
-                        if finished and count_finished(finished):
-                            return True
-                        if finished:
-                            break  # 重进时又等完别的活动：本批提前结束，交给下一轮
+                if dispatched < batch:
+                    finished = self._next_adventure_ready()
+                    if finished and self.pending is not None:
+                        return True  # 延时收尾：pending 已登记，本轮直接结束
+                    if finished and count_finished(finished):
+                        return True
+                    if finished:
+                        break  # 重进时又等完别的活动：本批提前结束，交给下一轮
             if max_rounds and round_no >= max_rounds:
                 self.ensure_main_page()
                 log(f'已跑完 {max_rounds} 轮，返回')
                 return done > start_done
-            log(f'本轮连跑 {batch} 次冒险完成，回主页面重新开始')
+            log(f'本轮连跑 {dispatched} 次冒险完成，回主页面重新开始')
+
+    def _next_adventure_ready(self, after_recall: bool = False) -> str | None:
+        """进入下一场冒险的准备页。
+
+        完成/召回后通常停在"出门"页（main_sign 识别不到），直接点冒险入口可
+        省一次 back + 出门；召回后若确实回到了主页面（家里），先回家再重进
+        （在主页面直接点冒险入口会空点 10 次，历史教训见 15:07 日志）。
+        返回 None 表示已在准备页；非 None 表示重进时先等完了该活动，
+        由调用方走计数/结束逻辑。
+        """
+        prefix = '召回后' if after_recall else '冒险后'
+        if after_recall and self.see('main_sign'):
+            log('召回后已在主页面，回主页面重新进入冒险')
+            self.ensure_main_page()
+            return self.goto_adventure()
+        try:
+            self.click_until_gone_or_see(
+                'adventure', 'adventure_start', '前往冒险')
+            return None
+        except RuntimeError:
+            log(f'{prefix}直接点冒险入口失败，回主页面重新进入')
+            self.ensure_main_page()
+            return self.goto_adventure()
 
 
 if __name__ == '__main__':

@@ -34,8 +34,10 @@ PyQt6（Fluent Widgets）图形界面内嵌 scrcpy 实时画面，任务队列�
 - **学习工作时长上限**：学习/打工时长按学园与所选时长结算累计，
   累计 >= `schedule.daily_hour_limit`（小时，0=不限）后**今天不再学习只打工**；
   首次运行新版本时，老进度只有次数会按旧版点数系数自动换算成时长（只迁移一次）。
-- **冒险场景**：每天到达配置时间后优先冒险，连跑 `adventure.batch` 次；
-  可开启"天色不对"自动召回（点完"确认召回"会验证生效，召回后直接回出门页连跑）。
+- **冒险场景**：每天到达配置时间后优先冒险，连跑 `adventure.batch` 次（至少 1）；
+  可开启"天色不对"自动召回：检测窗口内（`adventure.skip_bad_weather_wait`，默认 10 秒）
+  每秒 OCR 一次，命中即召回；被召回的场次**不计次数**，并在同一轮里立刻重开下一场，
+  连续召回 6 次才回主页面。
 - **被雇佣检查/召回**：按时间段定时出门检测被雇佣中，按配置"等到 25/75"或"立刻召回"处理，
   召回自动计数后回主页面；被雇佣期间主任务不触发。
 - **好友护理 / 雇佣好友**：按时间段 + 调度间隔巡检指定好友家（ocr检测/一键护理）；
@@ -173,8 +175,9 @@ exe 旁 `runs/resources/frida-server/` 即可。注入前会等 QQ 启动稳定�
 | `schedule.daily_hour_limit` | 学习工作时长上限（小时，0=不限）：累计学习+打工时长 >= 上限后只打工 |
 | `schedule.check_interval` | 上课/打工/冒险/被雇佣进行中状态的统一检查间隔（秒） |
 | `schedule.back_method` | 返回方式：`系统返回`（Android 返回键，默认）/ `返回图标`（定位 back 按钮点击） |
-| `adventure.times_per_day` / `start_time` / `batch` | 每天冒险次数 / 调度时间（HH:MM）/ 单轮连跑次数 |
-| `adventure.skip_bad_weather` | 遇到"天色不对"自动召回计入一次冒险 |
+| `adventure.times_per_day` / `start_time` | 每天冒险次数 / 调度时间（HH:MM） |
+| `adventure.batch` | 一轮连跑的冒险次数（至少 1；跑满后回主页面） |
+| `adventure.skip_bad_weather` / `skip_bad_weather_wait` | 遇到"天色不对"自动召回（不计次、同轮立刻重开）/ 检测窗口秒数（3~60，默认 10） |
 | `care.energy_threshold` / `clean_threshold` | 体力 / 清洁阈值，低于则喂食 / 洗澡 |
 | `friend_care.*` / `hire_friend.*` | 好友护理 / 雇佣好友的开关、时间段、好友名、调度间隔、次数 |
 | `employed.*` | 被雇佣检查的开关、时间段、间隔、召回策略 |

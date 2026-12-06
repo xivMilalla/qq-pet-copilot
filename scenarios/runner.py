@@ -543,6 +543,7 @@ class Runner:
         # （否则 _run_round 跑 adventure 时日志/内部上限还是旧值）
         self.adventure.times_per_day = adv.times_per_day
         self.adventure.skip_bad_weather = adv.skip_bad_weather
+        self.adventure.skip_bad_weather_wait = adv.skip_bad_weather_wait
         self.adventure.batch = adv.batch
         if adv.type in ('附近走走', '诗和远方'):
             self.adventure.adv_type = adv.type
