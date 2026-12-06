@@ -98,7 +98,7 @@ from src.progress import (
 )
 from src.queue_status import save_queue_status
 from src.recover import launch_emulator_if_offline, reenter_pet
-from src.scenario import StatBlocked, TaskDeferred
+from src.scenario import MainPageLost, StatBlocked, TaskDeferred
 from src.status_cache import update_status
 from src.u2dev import U2Device
 from PIL import Image
@@ -121,6 +121,10 @@ RECOVERY_RESET_AFTER = 3600
 # 参考 qq-farm-copilot 的 failure_interval 队列机制——失败任务重新排期，
 # 调度器先执行其他任务，到点后 due() 自动放行重试
 SIDE_TASK_RETRY_DELAY = 1800
+# 回主页面失败时的轻量恢复（重开 QQ 宠物页，不重启设备）限流：
+# 连续多次重开仍失败说明设备/游戏真的坏了，交回 recover() 重启设备
+PET_REOPEN_LIMIT = 3
+PET_REOPEN_RESET_AFTER = 3600
 
 
 class ScenarioFailed(Exception):
@@ -184,6 +188,8 @@ class Runner:
         self.employed = EmployedScenario(dev)
         self.recoveries = 0  # 连续异常恢复次数（成功跑完一轮清零；距上次超过 RECOVERY_RESET_AFTER 也清零）
         self.last_recovery_at = 0.0  # 上次发起恢复的 monotonic 时间
+        self.pet_reopens = 0  # 回主页面失败后"重开宠物页"的连续次数（限流用）
+        self.last_pet_reopen_at = 0.0  # 上次重开宠物页的 monotonic 时间
         self.retry_after: dict[str, datetime] = {}  # 支线任务名 -> 失败后的下次可执行时间
         self.visit_dead = False  # 踩踩今天不再可用（执行失败）
         self.pk_dead = False     # PK 今天不再可用（执行失败）
@@ -394,6 +400,22 @@ class Runner:
                 raise ScenarioFailed(last)
         except (PKDeferred, TaskDeferred):
             raise  # 场景主动要求临时推迟（如 PK 连续超时 / 雇佣好友发现活动进行中），不做重试/恢复
+        except MainPageLost as e:
+            # 回主页面失败（前台已不在宠物页 / 连续返回过多）：先轻量重开宠物页，
+            # 不重启设备——旧行为是重试一次后直接走 recover()，日志里一天误重启
+            # 模拟器 17 次（"返回过快一路退到安卓桌面"的连锁反应）
+            log(f'{name} 回主页面失败: {e}，先重开 QQ 宠物页（不重启设备）')
+            self._capture_failure_image('mainpage1')  # 截图记录现场，不发告警
+            if self.reopen_pet_page():
+                try:
+                    return self._run_round(scen)
+                except MainPageLost as e2:
+                    log(f'{name} 重开宠物页后仍回不到主页面: {e2}，走重启恢复')
+                    self._capture_failure_image('mainpage2')
+                except Exception as e2:
+                    log(f'{name} 重开宠物页后重试仍失败: {e2}，走重启恢复')
+                    self._capture_failure_image('retry2')
+            return self._recover_and_retry(scen, name, fatal)
         except Exception as e:
             log(f'{name} 执行异常: {e}，回主页面重试一次')
             self._capture_failure_image('retry1')  # 截图记录现场，不发告警
@@ -402,6 +424,11 @@ class Runner:
         except Exception as e:
             log(f'{name} 回主页面重试仍失败: {e}，尝试重启设备恢复')
             self._capture_failure_image('retry2')  # 截图记录现场，不发告警
+        return self._recover_and_retry(scen, name, fatal)
+
+    def _recover_and_retry(self, scen, name: str, fatal: bool) -> bool:
+        """重恢复（按 recover.method 重启游戏/模拟器/设备）后再试最后一轮；
+        仍失败按 fatal 分流：主任务告警退出，支线抛 ScenarioFailed 重新排期。"""
         if self.recover():
             try:
                 return self._run_round(scen)
@@ -501,6 +528,39 @@ class Runner:
                      self.friend_care, self.hire_friend, self.employed):
             scen.dev = dev
         log('恢复完成，继续调度')
+        return True
+
+    def reopen_pet_page(self) -> bool:
+        """轻量恢复：重开 QQ 宠物页（不重启设备），并刷新各场景的设备连接。
+
+        回主页面失败（MainPageLost）时优先走这里：模拟器模式下按"重启游戏"
+        处理——force-stop QQ 后用 opener 直开宠物页，秒级完成；只有这里也失败
+        才退回 recover()（按 recover.method 重启设备/模拟器）。
+
+        带限流：1 小时内最多 PET_REOPEN_LIMIT 次，防止设备真故障时反复重开
+        （超过后交 recover() 重启设备，再不行由 run_one 的告警/退避收尾）。
+        """
+        now = time.monotonic()
+        if self.pet_reopens >= PET_REOPEN_LIMIT:
+            if now - self.last_pet_reopen_at < PET_REOPEN_RESET_AFTER:
+                log(f'已连续重开宠物页 {self.pet_reopens} 次，改走重启恢复')
+                return False
+            self.pet_reopens = 0
+        self.pet_reopens += 1
+        self.last_pet_reopen_at = now
+        try:
+            dev = reenter_pet(self.school.dev.adb, '重启游戏',
+                              use_opener=self.use_opener,
+                              opener_serial=self.opener_serial,
+                              emulator_restart_cmd=self.school.cfg.recover.emulator_restart_cmd,
+                              emulator_cfg=self.school.cfg.emulator)
+        except Exception as e:
+            log(f'轻量恢复失败（重开宠物页）: {e}')
+            return False
+        for scen in (self.school, self.work, self.adventure, self.care, self.visit, self.pk,
+                     self.friend_care, self.hire_friend, self.employed):
+            scen.dev = dev
+        log('轻量恢复完成（已重开 QQ 宠物页），继续调度')
         return True
 
     def reload_config(self) -> None:
@@ -849,6 +909,13 @@ class Runner:
                         continue
                     log('学习和打工都已达当天上限，结束')
                     return
+            except MainPageLost as e:
+                # 回主页面失败：先轻量重开宠物页（不重启设备），失败才走重启恢复
+                log(f'调度循环回主页面失败: {e}，先重开 QQ 宠物页（不重启设备）')
+                if self.reopen_pet_page():
+                    continue
+                if not self.recover():
+                    self._alert_and_exit(f'调度循环回主页面失败且恢复失败: {e}')
             except Exception as e:
                 # 兜底：循环体内未捕获的异常（u2 断开、设备卡死等）走重启恢复，
                 # 恢复失败（连续 RECOVERY_LIMIT 次）发告警通知后退出
@@ -981,6 +1048,13 @@ class TaskQueueRunner(Runner):
                 if not executed:
                     if not self._sleep_until_next(tasks, order):
                         return
+            except MainPageLost as e:
+                # 回主页面失败：先轻量重开宠物页（不重启设备），失败才走重启恢复
+                log(f'调度循环回主页面失败: {e}，先重开 QQ 宠物页（不重启设备）')
+                if self.reopen_pet_page():
+                    continue
+                if not self.recover():
+                    self._alert_and_exit(f'调度循环回主页面失败且恢复失败: {e}')
             except Exception as e:
                 # 兜底：循环体内未捕获的异常（u2 断开、设备卡死等）走重启恢复，
                 # 恢复失败（连续 RECOVERY_LIMIT 次）发告警通知后退出

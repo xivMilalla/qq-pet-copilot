@@ -1,6 +1,7 @@
 """场景基类：设备连接、截图、u2/OCR 定位点击、通用导航。"""
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -21,6 +22,10 @@ from .u2dev import U2Device
 CLICK_INTERVAL = 1.0       # 连续点击/重试间隔（秒）
 NAV_TIMEOUT = 10           # 单个阶段最多重试次数，超过认为卡死抛异常
 MAIN_PAGE_ATTEMPTS = 10    # 回主页面最多尝试次数（识别 main_sign / 点 back）
+MAIN_PAGE_BACK_LIMIT = 3   # 回主页面连续按返回的上限：超过就交上层重开宠物页。
+                           # 页面切换有延迟，旧实现返回后立刻 continue，10 次返回
+                           # 会在 5 秒内连发，直接从宠物页退到 QQ 主界面乃至安卓桌面
+QQ_PACKAGE = 'com.tencent.mobileqq'  # 手机 QQ 包名（判断是否还在游戏内，只读）
 BUSY_GATE_ATTEMPTS = 2     # 出门后进行中状态的检测次数（活动面板加载有几秒延迟）
 LEAVE_HOME_ATTEMPTS = 3    # 点击出门失败（点完 main_sign 仍在主页面）时的重试次数
 WAIT_LOG_INTERVAL = 300.0  # 长等待期间的心跳日志间隔（秒），避免每轮检测刷屏
@@ -49,6 +54,15 @@ class StatBlocked(Exception):
     主页面护理一次，调度器应重试当前任务一次（不算失败、不重启）。与
     TaskDeferred（延后）、ScenarioFailed（失败退避）语义不同：护理已完成，
     立即重试当前任务。"""
+
+
+class MainPageLost(RuntimeError):
+    """回主页面失败：前台已不在手机 QQ 内（退到 QQ 主界面/安卓桌面），或连续
+    按返回达到 MAIN_PAGE_BACK_LIMIT 次仍识别不到 main_sign。
+
+    与 ScenarioFailed（普通失败退避）不同：此时再按返回只会继续往外退，调度器
+    应先用轻量方式重开宠物页（reopen_pet_page，不重启设备），失败才走重启恢复。
+    继承 RuntimeError 以兼容既有 `except Exception` 处理链。"""
 
 
 # 点 *_start 开始上课/打工/冒险/PK 时，体力/清洁不足弹窗（content-desc 整句，u2 定位）
@@ -190,6 +204,32 @@ class DeviceScenario:
         self.click(hit[0], hit[1])
         return True
 
+    def foreground_app(self) -> tuple[str | None, str | None]:
+        """当前前台应用 (package, activity)；拿不到返回 (None, None)。
+
+        优先 u2 的 app_current()（uiautomator2 3.x 会解析 mCurrentFocus），失败
+        回退 adb dumpsys window 自己解析。两者都只读，任何失败都不影响主流程——
+        识别不到就按"未知"处理，守卫退回只靠返回次数上限。
+        """
+        try:
+            info = self.dev.d.app_current() or {}
+            pkg = info.get('package') or None
+            if pkg:
+                return pkg, info.get('activity') or None
+        except Exception as e:  # noqa: BLE001 - 前台识别失败按未知处理
+            log(f'读取前台应用失败（u2）: {e}')
+        try:
+            out = self.dev.adb._run('shell', 'dumpsys', 'window',
+                                    check=False).stdout.decode('utf-8', 'replace')
+        except Exception as e:  # noqa: BLE001
+            log(f'读取前台应用失败（adb）: {e}')
+            return None, None
+        # 形如 mCurrentFocus=Window{1a2b3c u0 com.tencent.mobileqq/.activity.SplashActivity}
+        m = re.search(r'mCurrentFocus=Window\{[^}]*?u0\s+([\w.]+)/([\w.$]+)', out)
+        if not m:
+            return None, None
+        return m.group(1), m.group(2)
+
     def ensure_main_page(self):
         """确认在主页面；不在则点 back 直到回来，返回主页面控件树快照。
 
@@ -197,10 +237,19 @@ class DeviceScenario:
         连续 schedule.main_page_checks 次（默认 1 = 立即点 back）识别都失败
         才允许点 back（主页面点 back 会退出游戏，需要宽限防识别抖动误退）。
         返回的 source 可直接给同一个页面上的后续 XPath 定位复用。
+
+        三道守卫（2026-12 修复"返回过快一路退到安卓桌面，进而误重启模拟器"）：
+        - 前台不是手机 QQ：一次返回都不按，直接抛 MainPageLost（此时按返回没有
+          意义，只会误退出别的 App）；
+        - 连续按返回最多 MAIN_PAGE_BACK_LIMIT 次，达到上限抛 MainPageLost，
+          交调度器重开宠物页；旧实现最多会连按 10 次；
+        - 每次返回后等 CLICK_INTERVAL 秒再看：给页面切换留时间，避免返回连发
+          把还没渲染出来的主页面"退过头"。
         """
         checks = max(1, int(getattr(self.cfg.schedule, 'main_page_checks', 1) or 1))
         max_attempts = MAIN_PAGE_ATTEMPTS * checks
         misses = 0
+        backs = 0
         for attempt in range(1, max_attempts + 1):
             screen, source = self.snapshot()
             hit = self.see('main_sign', screen, source)
@@ -213,15 +262,26 @@ class DeviceScenario:
                 time.sleep(CLICK_INTERVAL)
                 continue
             misses = 0
+            pkg, act = self.foreground_app()
+            if pkg and pkg != QQ_PACKAGE:
+                log(f'未识别到主页面：前台是 {pkg}/{act}，已不在手机 QQ 内，'
+                    '不再按返回，交上层重开宠物页')
+                raise MainPageLost(f'前台不在手机 QQ 内（{pkg}/{act}）')
+            if backs >= MAIN_PAGE_BACK_LIMIT:
+                log(f'未识别到主页面：已连续按返回 {backs} 次'
+                    f'（上限 {MAIN_PAGE_BACK_LIMIT}），不再按返回，交上层重开宠物页')
+                raise MainPageLost(f'连续按返回 {backs} 次仍未回到主页面')
             if self.go_back(screen, source):
+                backs += 1
                 log('未识别到主页面'
                     + (f'（连续 {checks} 次）' if checks > 1 else '')
-                    + '，执行返回')
+                    + f'，执行返回（第 {backs}/{MAIN_PAGE_BACK_LIMIT} 次）')
+                time.sleep(CLICK_INTERVAL)  # 给页面切换留时间，避免连发退过头
                 continue
             if attempt == 1 or attempt == max_attempts:
                 log(f'未识别到主页面也找不到 back，等待重试 ({attempt}/{max_attempts})')
             time.sleep(CLICK_INTERVAL)
-        raise RuntimeError('无法回到主页面')
+        raise MainPageLost('无法回到主页面')
 
     def handle_low_stat_dialog(self, source=None) -> None:
         """点 *_start 开始任务时，同时检测"体力/清洁不足"弹窗（content-desc 整句）。

@@ -33,7 +33,9 @@ $PY build.py --emulator          # 模拟器版（内置 frida 客户端；frida
 ```
 
 - 无设备测试：用 `DeviceScenario.__new__(DeviceScenario)` 跳过 u2 设备连接，
-  桩掉 `see()` / `click()` 后调用被测方法（见历史上对 `wait_end` 的测试方式）。
+  桩掉 `see()` / `click()` 后调用被测方法（见历史上对 `wait_end` 的测试方式）；
+  独立脚本形式的无设备单测可直接跑，如 `$PY tools/test_main_page_guard.py`
+  （回主页面三道守卫 + 轻量恢复优先于重启设备）。
 - 无头 GUI 测试：`QT_QPA_PLATFORM=offscreen $PY -c ...`，
   并补丁 `MainWindow._start_all = lambda self: None` 避免拉起 scrcpy/调度器。
   注意 offscreen 平台**字体库为空**（截图全是豆腐块）：验收截图需先
@@ -144,6 +146,15 @@ $PY build.py --emulator          # 模拟器版（内置 frida 客户端；frida
   未选中 ~0.14）判断选中态，未选中才点击（点已选中卡可能反取消）；识别/选中失败
   只记日志不阻塞。类型配置 `adventure.type`（默认 附近走走）。结算页新增"继续冒险"
   按钮，但连跑仍走 quit 回出门页再进的老链路。
+- **回主页面守卫**（2026-12 修复"返回过快退到桌面→误重启模拟器"）：
+  `DeviceScenario.ensure_main_page()` 识别不到 `main_sign` 时，每次按返回后等
+  `CLICK_INTERVAL`（1s）再看，**连续返回上限 `MAIN_PAGE_BACK_LIMIT = 3`**；超过上限、
+  或 `foreground_app()` 显示前台已不是 `com.tencent.mobileqq`（退到 QQ 主界面/安卓桌面），
+  抛 `MainPageLost`（继承 RuntimeError）。此时**按返回没有意义**（只会继续往外退），
+  调度层先 `Runner.reopen_pet_page()` 轻量重开宠物页（`reenter_pet(adb,'重启游戏')`，
+  不重启设备，1 小时内最多 `PET_REOPEN_LIMIT = 3` 次），失败才 `recover()` 重启设备/模拟器。
+  新增页面/流程改导航时不要绕过 `ensure_main_page()` 自己连按返回。
+  前台识别优先 u2 `app_current()`，失败回退 `dumpsys window` 的 `mCurrentFocus`。
 - **冒险"天色不对"跳过**（2026-12 修复）：冒险详情框第一句固定是"我出门了…"、
   "天色不对"在第二句，第二句的渲染时机不固定——旧实现固定 `time.sleep(5)` 后只 OCR
   一次，实测常常还没渲染就放行（"时灵时不灵"）。现改为窗口轮询：窗口 =
