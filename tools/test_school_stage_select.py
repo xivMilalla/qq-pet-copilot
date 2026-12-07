@@ -18,6 +18,7 @@
 import importlib.util
 import os
 import sys
+import types
 
 import numpy as np
 
@@ -73,6 +74,11 @@ FRAME_SINGLE_NAME = [
     ('初级学园', 200, 300, 0.97),
 ]
 
+# 点到「已毕业」的学园后弹出的毕业寄语（没有学园名，_page_state 判为 unknown）
+FRAME_DIALOG = [
+    ('希望你能继续努力，下一站我们中级学园', 300, 700, 0.95),
+]
+
 
 class FakeTime:
     """假时钟：sleep 只推进 monotonic，避免测试真等 8 秒。"""
@@ -103,6 +109,11 @@ class Harness:
         if target is not None:
             self.frame = target
 
+    def on_see(self, name, screen=None, source=None):
+        if name == 'school_start' and self.school_start_visible:
+            return (0, 0, 1.0)
+        return None
+
     def on_back(self):
         self.backs += 1
         return True
@@ -113,11 +124,10 @@ def make_scenario(harness):
     scen.attribute = '力量'
     scen._graduated_once = False
     scen.screen = lambda: SCREEN
-    scen.see = lambda name, *a, **k: (
-        (0, 0, 1.0) if name == 'school_start' and harness.school_start_visible else None
-    )
+    scen.see = harness.on_see
     scen.click = harness.on_click
     scen.go_back = harness.on_back
+    scen.dev = types.SimpleNamespace(hierarchy=lambda: object())
     return scen
 
 
@@ -175,19 +185,15 @@ def main() -> int:
     if result is not True or h.clicks:
         failures.append('真机分支不应点击学园')
 
-    # 2. 选择页：初中级都点，初级已毕业停留，中级进面板
+    # 2. 选择页：按 进修→高级→中级 从高到低探测，未解锁的点不动，中级进面板
+    #    （点的是 OCR 学园名标签本身；已毕业的低阶段留到最后，避免弹毕业寄语遮挡）
     h = Harness(list(FRAME_SELECTOR))
-    h.click_map = {
-        (200, 300): 'stay',   # 初级学园：已毕业，停在选择页
-        (200, 500): list(FRAME_PANEL),  # 中级学园：进面板
-    }
-    h.click_map[(200, 300)] = list(FRAME_SELECTOR)
-    h.click_map[(200, 500)] = list(FRAME_PANEL)
+    h.click_map[(200, 500)] = list(FRAME_PANEL)     # 中级学园：进面板
     result = run_case('选择页回退', h)
     if result is not True or h.saved != '中级学园':
         failures.append(f'应回退到中级学园并进入面板，实际 {result!r} saved={h.saved}')
-    if len(h.clicks) < 2:
-        failures.append('应先尝试初级再尝试中级')
+    if h.clicks != [(200, 900), (200, 700), (200, 500)]:
+        failures.append(f'应从高到低点击学园名，实际 clicks={h.clicks}')
 
     # 3. current_school 命中：首选即成功
     h = Harness(list(FRAME_SELECTOR), current='中级学园')
@@ -220,10 +226,20 @@ def main() -> int:
     if result is not False or h.clicks:
         failures.append(f'单学园名时不应进入选择流程，实际 {result!r}')
 
+    # 8. 点出「毕业寄语」弹窗时：按返回关闭，回不到选择页就报错中止（不盲点）
+    h = Harness(list(FRAME_SELECTOR))
+    h.click_map[(200, 900)] = list(FRAME_DIALOG)
+    result = run_case('毕业弹窗保护', h)
+    if (not isinstance(result, RuntimeError)
+            or '关闭弹窗后未回到选择页' not in str(result)):
+        failures.append(f'弹出毕业寄语后应中止，实际 {result!r}')
+    if h.backs != 1:
+        failures.append(f'弹窗出现后应按一次返回，实际 backs={h.backs}')
+
     if failures:
         print('\n[FAIL] ' + '；'.join(failures))
         return 1
-    print('\n[PASS] 学园选择页判定与自动选学园 7 组用例全部通过')
+    print('\n[PASS] 学园选择页判定与自动选学园 8 组用例全部通过')
     return 0
 
 
