@@ -6,6 +6,9 @@
    -> 等待结束并退出，等完的课程/工作计入对应场景的当天次数，
       回主页面结束本轮，由执行器重新判断限制条件后再决定下一步
 3. 每 1 秒点击一次 school，直到出现 school_start 按钮；
+   真机点学校直接进选课面板；部分模拟器（如 MuMu/Android 12）会先弹出
+   「学园选择页」列出初级/中级/高级/进修学院，需要再点当前阶段才进面板，
+   代码按页面文案自动判断并点选当前学园（见 _enter_stage_from_selector）；
    若出现毕业标志（"去找同学玩"——毕业时学校面板没有"去上课"），
    点"关闭"再点两次 back 回主页面，重新进学校选择下一阶段课程
 4. 选课：先 OCR 上半屏识别学园阶段（初级/中级学园课程顺序固定为
@@ -28,10 +31,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.ocr import ocr_texts
+from src.ocr import find_text, ocr_texts
 from src.progress import (
     SCHOOL_PROGRESS_FILE,
     count_cross,
+    get_current_school,
     load_progress,
     log,
     log_history,
@@ -62,6 +66,14 @@ INSTITUTE_ATTRIBUTE_COURSES = {
     '智力': 'select_box_3',
 }
 ADVANCED_STAGES = ('高级学园', '进修学院')
+# 「学园选择页」：部分环境（MuMu/Android 12 模拟器）点宠物学园后不会直接进选课面板，
+# 而是先列出四个学园，需要再点当前阶段才进面板；真机（Android 14）直接进面板。
+# 两个页面都会出现多个学园名（选课面板叠在地图上、背后的标签仍在），
+# 所以只能靠面板独有的文案（学分/年级/用时/规则说明…）来区分。
+STAGE_NAMES = ('初级学园', '中级学园', '高级学园', '进修学院')
+PANEL_MARKERS = ('学分', '年级', '研修生', '用时', '规则说明', '升')
+STAGE_SELECT_TIMEOUT = 8.0
+STAGE_PROBE_WAIT = 1.2
 # 面板标题识别规则（在选课页检测，页面只有一个学园标题，不需要靠编号/后缀防误判）：
 # - 初级/中级/高级学园：形如"初级学园 5年级"（年级可省略）
 # - 进修学院：形如"进修学院 研修生12" / "进修学院 研修生Ⅰ"，真实 OCR 常把编号
@@ -128,9 +140,12 @@ class SchoolScenario(DeviceScenario):
                     self.click(school[0], school[1])
                     clicked = True
                 elif clicked:
-                    # 学校气泡点完消失但面板标志没识别到：已进入面板，继续选课
-                    log('前往学校: school 已消失，进入选课')
-                    return None
+                    # 学校气泡点完消失、面板标志却还没出现：可能是真机直接进选课，
+                    # 也可能是模拟器弹出了「学园选择页」，先按页面状态判断再决定
+                    if self._enter_stage_from_selector():
+                        clicked = False
+                        continue
+                    raise RuntimeError('前往学校: 点学园后未进入选课页')
                 else:
                     log(f'前往学校: 未找到 school，等待重试 ({attempt}/{NAV_TIMEOUT})')
                 time.sleep(CLICK_INTERVAL)
@@ -156,9 +171,91 @@ class SchoolScenario(DeviceScenario):
                 raise RuntimeError('毕业面板关闭后未找到 back 按钮')
             time.sleep(CLICK_INTERVAL)
 
+    # ---- 学园选择页（部分是模拟器才有的中间页） ----
+
+    @staticmethod
+    def _stage_hits(results: list[tuple[str, int, int, float]]) -> list[tuple[str, int, int]]:
+        """一帧 OCR 里命中的学园名及坐标，按 STAGE_NAMES 顺序返回。"""
+        hits = []
+        for name in STAGE_NAMES:
+            hit = find_text(results, name)
+            if hit:
+                hits.append((name, hit[0], hit[1]))
+        return hits
+
+    def _page_state(self, screen=None) -> str:
+        """区分「学园选择页」和「选课面板」，返回 'panel' / 'selector' / 'unknown'。
+
+        选课面板是叠在地图上的，背后的学园标签还在画面里，所以两个页面都会
+        命中多个学园名；真正能区分的只有面板独有的文案（学分/年级/用时等）。
+        """
+        results = ocr_texts(screen if screen is not None else self.screen())
+        if any(
+            marker in text.replace(' ', '')
+            for text, *_ in results
+            for marker in PANEL_MARKERS
+        ):
+            return 'panel'
+        if len(self._stage_hits(results)) >= 2:
+            return 'selector'
+        return 'unknown'
+
+    def _enter_stage_from_selector(self) -> bool:
+        """在「学园选择页」上点开当前阶段的学园，进入选课面板。
+
+        候选顺序：上次学习的学园（school_progress.json 的 current_school）优先，
+        其后按 初级/中级/高级/进修 补齐。点到已毕业或未解锁的学园会停留在
+        选择页，此时返回重试下一个；成功判据是出现选课面板或「去上课」按钮，
+        不依赖学园标签消失（选课面板后面标签仍在）。
+        """
+        deadline = time.monotonic() + STAGE_SELECT_TIMEOUT
+        state = 'unknown'
+        while time.monotonic() < deadline:
+            state = self._page_state()
+            if state == 'panel' or self.see('school_start'):
+                log('前往学校: 已在选课面板，无需选择学园')
+                return True
+            if state == 'selector':
+                break
+            time.sleep(0.5)
+        if state != 'selector':
+            log('前往学校: 未出现学园选择页')
+            return False
+
+        current = get_current_school() or ''
+        order = ([current] if current in STAGE_NAMES else []) + [
+            name for name in STAGE_NAMES if name != current
+        ]
+        for name in order:
+            hit = find_text(ocr_texts(self.screen()), name)
+            if not hit:
+                log(f'学园选择页: 画面上找不到「{name}」，跳过')
+                continue
+            log(f'学园选择页: 点击「{name}」({hit[0]}, {hit[1]})')
+            self.click(hit[0], hit[1])
+            time.sleep(STAGE_PROBE_WAIT)
+            if self._page_state() == 'panel' or self.see('school_start'):
+                set_current_school(name)
+                log(f'学园选择页: 已进入「{name}」的选课面板')
+                return True
+            log(f'学园选择页: 点「{name}」后仍是选择页（可能已毕业/未解锁），返回重试')
+            self.go_back()
+            time.sleep(CLICK_INTERVAL)
+            if self._page_state() != 'selector':
+                # go_back 把选择页关回了地图，重新点一次学校建筑
+                building = self.see('school')
+                if building:
+                    self.click(building[0], building[1])
+                    time.sleep(STAGE_PROBE_WAIT)
+        raise RuntimeError(f'学园选择页: 未找到可进入的学园（已尝试 {"/".join(order)}）')
+
     def select_course(self) -> None:
-        """选课：先 OCR 上半屏识别学园阶段决定点哪个框，
-        再把第一框拖到第三框归位（两次）后点选。"""
+        """选课：先确认不在「学园选择页」上，再 OCR 上半屏识别学园阶段决定点哪个框，
+        并把第一框拖到第三框归位（两次）后点选。"""
+        if self._page_state() == 'selector':
+            log('选择课程: 当前在学园选择页，先进入当前学园')
+            if not self._enter_stage_from_selector():
+                raise RuntimeError('学园选择页: 未进入选课面板')
         box = self.resolve_course_box()
         self.reset_select_boxes(drags=3)
         log(f'选择课程: {self.attribute} ({box})')

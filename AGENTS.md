@@ -106,6 +106,16 @@ $PY build.py --emulator          # 模拟器版（内置 frida 客户端；frida
   **学习/打工轮播选择框**（`select_box_container`）：锚定嵌套双层 RecyclerView 的
   内层卡片行容器 `//RV//RV/FrameLayout[1]`（对中间 FrameLayout 层级增减免疫），
   容器 bounds 按 2:2:1 分割出三个可见卡槽中心。
+  **学园选择页（部分是模拟器才有的中间页）**：真机（Android 14）点「宠物学园」直接进
+  选课面板；部分模拟器（MuMu/Android 12）会先列出初级/中级/高级/进修学院，需要再点
+  当前阶段才进面板。`scenarios/school.py` 的 `_page_state()` 分三态：先看面板独有文案
+  （`PANEL_MARKERS`：学分/年级/研修生/用时/规则说明/升）→ `panel`；否则同帧 ≥2 个
+  学园名 → `selector`。**不能用“同帧 ≥2 个学园名”单独判断**——选课面板叠在地图上，
+  背后的学园标签仍在画面里。`_enter_stage_from_selector()` 依次尝试 current_school →
+  初级→中级→高级→进修，点到已毕业/未解锁的学园会停留在选择页，此时按 back 返回并试
+  下一个，直到出现选课面板或 `school_start`；`goto_school` 在「school 消失但没等到
+  school_start」时调用它，`select_course()` 开头再兜底判断一次。离线用例见
+  `tools/test_school_stage_select.py`。
 - **洗澡搓洗**：搓洗点位按分辨率百分比（`care.py` 的 `SCRUB_TOP_PCT` / `SCRUB_BOTTOM_PCT`），
   起点取 `shower_10` 控件中心；搓洗中清洁连续 `SCRUB_STALL_REPRESS` 回合不提升判定
   按压失效（模拟器 minitouch 会话静默中断，touch_move 全丢），自动抬手重按肥皂自愈；
