@@ -204,9 +204,9 @@ class SchoolScenario(DeviceScenario):
         """在「学园选择页」上点开当前阶段的学园，进入选课面板。
 
         候选顺序：上次学习的学园（school_progress.json 的 current_school）优先，
-        其后按 初级/中级/高级/进修 补齐。点到已毕业或未解锁的学园会停留在
-        选择页，此时返回重试下一个；成功判据是出现选课面板或「去上课」按钮，
-        不依赖学园标签消失（选课面板后面标签仍在）。
+        其后按 初级/中级/高级/进修 补齐。点击点在学园名标签上方（建筑本体），
+        点到已毕业或未解锁的学园会停留在选择页，此时直接试下一个；成功判据是
+        出现选课面板或「去上课」按钮，不依赖学园标签消失（选课面板后面标签仍在）。
         """
         deadline = time.monotonic() + STAGE_SELECT_TIMEOUT
         state = 'unknown'
@@ -223,30 +223,37 @@ class SchoolScenario(DeviceScenario):
             return False
 
         current = get_current_school() or ''
+        # 学园按阶段从高到低探测：已毕业的低阶段点了会弹「毕业寄语」模态框，
+        # 会挡住后面的点击；未解锁的高阶段点了没反应、可以安全跳过，所以
+        # current_school 优先，其余按 进修/高级/中级/初级 顺序兜底。
         order = ([current] if current in STAGE_NAMES else []) + [
-            name for name in STAGE_NAMES if name != current
+            name for name in reversed(STAGE_NAMES) if name != current
         ]
         for name in order:
-            hit = find_text(ocr_texts(self.screen()), name)
-            if not hit:
+            fit = next(
+                (item for item in self._stage_hits(ocr_texts(self.screen()))
+                 if item[0] == name), None)
+            if not fit:
                 log(f'学园选择页: 画面上找不到「{name}」，跳过')
                 continue
-            log(f'学园选择页: 点击「{name}」({hit[0]}, {hit[1]})')
-            self.click(hit[0], hit[1])
+            _, x, y = fit
+            log(f'学园选择页: 点击「{name}」({x}, {y})')
+            self.click(x, y)
             time.sleep(STAGE_PROBE_WAIT)
-            if self._page_state() == 'panel' or self.see('school_start'):
+            state = self._page_state()
+            if state == 'panel' or self.see('school_start'):
                 set_current_school(name)
                 log(f'学园选择页: 已进入「{name}」的选课面板')
                 return True
-            log(f'学园选择页: 点「{name}」后仍是选择页（可能已毕业/未解锁），返回重试')
-            self.go_back()
-            time.sleep(CLICK_INTERVAL)
-            if self._page_state() != 'selector':
-                # go_back 把选择页关回了地图，重新点一次学校建筑
-                building = self.see('school')
-                if building:
-                    self.click(building[0], building[1])
-                    time.sleep(STAGE_PROBE_WAIT)
+            if state != 'selector':
+                # 出现了弹窗（毕业寄语等）：返回关闭，避免后续点击打在弹窗上
+                log(f'学园选择页: 点「{name}」后出现弹窗（{state}），返回关闭')
+                self.go_back()
+                time.sleep(CLICK_INTERVAL)
+                if self._page_state() != 'selector':
+                    raise RuntimeError('学园选择页: 关闭弹窗后未回到选择页')
+                continue
+            log(f'学园选择页: 点「{name}」未进入选课面板（可能未解锁），试下一个')
         raise RuntimeError(f'学园选择页: 未找到可进入的学园（已尝试 {"/".join(order)}）')
 
     def select_course(self) -> None:
